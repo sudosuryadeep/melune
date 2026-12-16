@@ -164,34 +164,66 @@ def format_duration(seconds) -> str:
 
 def _search_and_download(query: str) -> dict:
     folder = Path(tempfile.mkdtemp(dir=CACHE))
+
     opts = {
-        "format": "bestaudio/best", "outtmpl": str(folder / "audio.%(ext)s"),
-        "noplaylist": True, "quiet": True, "default_search": "ytsearch1",
-        "socket_timeout": 20, "retries": 3, "fragment_retries": 3,
-        "concurrent_fragment_downloads": 1, "max_filesize": 100 * 1024 * 1024,
-        "match_filter": yt_dlp.utils.match_filter_func("duration <= 1800 & !is_live"),
+        "format": "bestaudio/best",
+        "outtmpl": str(folder / "audio.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "default_search": "ytsearch1",
+        "socket_timeout": 20,
+        "retries": 3,
+        "fragment_retries": 3,
+        "concurrent_fragment_downloads": 1,
+        "max_filesize": 100 * 1024 * 1024,
+        "match_filter": yt_dlp.utils.match_filter_func(
+            "duration <= 1800 & !is_live"
+        ),
+
+        # JavaScript runtime support
+        "js_runtimes": {
+            "node": {
+                "path": "/usr/local/bin/node"
+            }
+        },
     }
+
     try:
         if DOWNLOAD_RATE > 0 and any(active.values()):
             opts["ratelimit"] = DOWNLOAD_RATE
+
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(query, download=True)
+
             if info and "entries" in info:
-                info = next((x for x in info["entries"] if x), None)
+                info = next(
+                    (x for x in info["entries"] if x), None
+                )
+
             if not info:
-                raise ValueError("No playable track found (maximum 30 minutes)")
+                raise ValueError(
+                    "No playable track found (maximum 30 minutes)"
+                )
+
             path = Path(ydl.prepare_filename(info))
+
             if not path.is_file():
                 raise ValueError("Audio download did not complete")
-            return dict(title=info.get("title", "Unknown"), duration=info.get("duration", 0),
-                        url=info.get("webpage_url", query), thumbnail=info.get("thumbnail"),
-                        artist=info.get("artist") or info.get("uploader") or info.get("channel"),
-                        file_path=str(path))
+
+            return dict(
+                title=info.get("title", "Unknown"),
+                duration=info.get("duration", 0),
+                url=info.get("webpage_url", query),
+                thumbnail=info.get("thumbnail"),
+                artist=info.get("artist")
+                or info.get("uploader")
+                or info.get("channel"),
+                file_path=str(path),
+            )
+
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)
         raise
-
-
 async def get_track(query: str, requested_by: str = None) -> Track:
     logger.info("Audio download queued")
     async with download_slots:
