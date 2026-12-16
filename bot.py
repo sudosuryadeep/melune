@@ -214,6 +214,23 @@ def cleanup(track):
         shutil.rmtree(Path(track.file_path).parent, ignore_errors=True)
 
 
+def error_reason(e: Exception, limit: int = 300) -> str:
+    """Short, chat-safe description of an exception — so failures are
+    visible right in Telegram instead of needing to dig through Render's
+    log viewer (which lags/truncates and is easy to lose the right line
+    in). Full traceback still goes to logger.exception() as before."""
+    text = str(e).strip()
+    # yt-dlp errors are often multi-line with the useful part on the last
+    # line (e.g. "ERROR: [youtube] <id>: <actual reason>")
+    text = text.splitlines()[-1].strip() if text else type(e).__name__
+    text = text.replace(str(CACHE), "<cache>")
+    if _cookiefile:
+        text = text.replace(_cookiefile, "<cookies>")
+    if len(text) > limit:
+        text = text[:limit].rstrip() + "…"
+    return text or type(e).__name__
+
+
 def get_queue(chat_id: int) -> deque:
     if chat_id not in queues:
         queues[chat_id] = deque()
@@ -656,9 +673,9 @@ async def play_cmd(_, message: Message):
             if entry and generation == generations[message.chat.id]:
                 await prepare_selection(status, results[0]["url"], message.from_user.first_name, generation)
         spawn(auto_pick())
-    except Exception:
+    except Exception as e:
         logger.exception("Search failed")
-        await status.edit_text("Search unavailable. Try again shortly.")
+        await status.edit_text(f"Search unavailable.\n\n{error_reason(e)}")
 
 
 selections = {}
@@ -762,10 +779,10 @@ async def prepare_selection(status, url, name, generation):
         await status.edit_text("𝑚𝑒𝑙𝑢𝑛𝑒 ☾  ·  preparing audio…", reply_markup=None)
         track = await get_track(url, name)
         position = await enqueue(status.chat.id, track, generation)
-    except Exception:
+    except Exception as e:
         cleanup(track)
         logger.exception("Playback preparation failed")
-        await status.edit_text("Unable to prepare playback. Check Render logs for the exact error (download or VC).")
+        await status.edit_text(f"Unable to prepare playback.\n\n{error_reason(e)}")
         return
     if position:
         await status.edit_text(now_playing_text(track, True, position), reply_markup=player_keyboard(status.chat.id in paused_at))
