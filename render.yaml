@@ -17,3 +17,7 @@ services:
         sync: false
       - key: FORCE_SUB_GROUP
         sync: false
+      - key: MELUNE_YT_PLAYER_CLIENTS
+        value: android,ios,web_safari,tv
+      - key: MELUNE_YT_COOKIES_B64
+        sync: false
