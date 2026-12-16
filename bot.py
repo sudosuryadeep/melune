@@ -105,8 +105,16 @@ if _cookies_b64:
         _f.write(base64.b64decode(_cookies_b64))
 
 YTDLP_PLAYER_CLIENTS = [
-    c.strip() for c in os.getenv("MELUNE_YT_PLAYER_CLIENTS", "android,ios,web_safari,tv").split(",") if c.strip()
+    c.strip() for c in os.getenv("MELUNE_YT_PLAYER_CLIENTS", "android,ios").split(",") if c.strip()
 ]
+# Kept to 2 clients on purpose. Each extra client in the list is a full
+# extra network round-trip to YouTube's player endpoint (yt-dlp queries
+# every listed client to merge available formats before picking one) — 4
+# clients means ~4x the requests for every single /play. android/ios also
+# don't need JS-signature solving, unlike web/web_safari/tv, which spin up
+# the deno runtime per request (added latency for no benefit here, since
+# android/ios alone already fixed the 403s). Add more back via
+# MELUNE_YT_PLAYER_CLIENTS only if android+ios start getting blocked again.
 
 
 def ytdlp_base_opts() -> dict:
@@ -118,7 +126,6 @@ def ytdlp_base_opts() -> dict:
         "retries": 5,
         "fragment_retries": 5,
         "extractor_retries": 3,
-        "sleep_interval_requests": 1,
     }
     if _cookiefile:
         opts["cookiefile"] = _cookiefile
@@ -230,9 +237,15 @@ def _search_and_download(query: str) -> dict:
     folder = Path(tempfile.mkdtemp(dir=CACHE))
     opts = {
         **ytdlp_download_opts(),
-        "format": "bestaudio/best", "outtmpl": str(folder / "audio.%(ext)s"),
+        # Cap bitrate — pytgcalls re-encodes to opus for the VC stream
+        # anyway, so there's no point fetching a 256kbps+ source just to
+        # throw the extra bits away. Smaller download = faster every time.
+        "format": "bestaudio[abr<=160]/bestaudio/best",
+        "outtmpl": str(folder / "audio.%(ext)s"),
         "noplaylist": True, "default_search": "ytsearch1",
-        "concurrent_fragment_downloads": 1, "max_filesize": 100 * 1024 * 1024,
+        # 4 parallel fragment downloads instead of 1 — only throttled back
+        # down via ratelimit below when another chat is actively streaming.
+        "concurrent_fragment_downloads": 4, "max_filesize": 100 * 1024 * 1024,
         "match_filter": yt_dlp.utils.match_filter_func("duration <= 1800 & !is_live"),
     }
     try:
