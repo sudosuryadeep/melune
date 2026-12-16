@@ -1,0 +1,6 @@
+kurigram>=2.1.38,<3
+tgcrypto
+py-tgcalls>=2.1.0,<3
+yt-dlp>=2024.10.0
+python-dotenv>=1.0.1,<2
+aiohttp>=3.10,<4
