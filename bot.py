@@ -110,7 +110,7 @@ YTDLP_PLAYER_CLIENTS = [
 
 
 def ytdlp_base_opts() -> dict:
-    """Shared yt-dlp options applied to every extraction/search call."""
+    """Common yt-dlp options shared by every call (search AND download)."""
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -119,15 +119,30 @@ def ytdlp_base_opts() -> dict:
         "fragment_retries": 5,
         "extractor_retries": 3,
         "sleep_interval_requests": 1,
+    }
+    if _cookiefile:
+        opts["cookiefile"] = _cookiefile
+    return opts
+
+
+def ytdlp_download_opts() -> dict:
+    """Options for actually fetching a video's audio (not search).
+
+    The player_client override is ONLY safe here. YouTube's search endpoint
+    (/youtubei/v1/search) is not served by the android/ios/tv innertube
+    clients — forcing them on search silently returns zero results (this is
+    what caused "No matching tracks found" on every query). The player page
+    (what download hits) is a separate endpoint that DOES support client
+    override, and that's the one that was hitting the 403/PO-token wall.
+    """
+    return {
+        **ytdlp_base_opts(),
         "extractor_args": {"youtube": {"player_client": YTDLP_PLAYER_CLIENTS}},
         "http_headers": {
             "User-Agent": "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36"
         },
     }
-    if _cookiefile:
-        opts["cookiefile"] = _cookiefile
-    return opts
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("musicbot")
@@ -214,7 +229,7 @@ def format_duration(seconds) -> str:
 def _search_and_download(query: str) -> dict:
     folder = Path(tempfile.mkdtemp(dir=CACHE))
     opts = {
-        **ytdlp_base_opts(),
+        **ytdlp_download_opts(),
         "format": "bestaudio/best", "outtmpl": str(folder / "audio.%(ext)s"),
         "noplaylist": True, "default_search": "ytsearch1",
         "concurrent_fragment_downloads": 1, "max_filesize": 100 * 1024 * 1024,
