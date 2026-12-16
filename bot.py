@@ -121,15 +121,15 @@ paused_at = {}
 cards = {}
 card_locks = defaultdict(asyncio.Lock)
 generations = defaultdict(int)
-download_slots = asyncio.Semaphore(1)
+download_slots = asyncio.Semaphore(max(1, min(2, int(os.getenv("MELUNE_DOWNLOAD_SLOTS", "1")))))
 autoplay = defaultdict(lambda: True)
 prefetch = {}
 history = defaultdict(lambda: deque(maxlen=30))
 background = set()
 TREND_QUERY = os.getenv("AUTOPLAY_QUERY", "latest popular Hindi Punjabi songs official audio")
-PREFETCH_ENABLED = os.getenv("MELUNE_PREFETCH", "0") == "1"
+PREFETCH_ENABLED = os.getenv("MELUNE_PREFETCH", "1") == "1"
 ARTWORK_ENABLED = os.getenv("MELUNE_ARTWORK", "1") == "1"
-DOWNLOAD_RATE = int(os.getenv("MELUNE_DOWNLOAD_RATE", "65536"))
+DOWNLOAD_RATE = int(os.getenv("MELUNE_DOWNLOAD_RATE", "262144"))
 
 def spawn(coro):
     task = asyncio.create_task(coro)
@@ -193,8 +193,11 @@ def _search_and_download(query: str) -> dict:
 
 
 async def get_track(query: str, requested_by: str = None) -> Track:
+    logger.info("Audio download queued")
     async with download_slots:
+        logger.info("Audio download started")
         data = await asyncio.to_thread(_search_and_download, query)
+        logger.info("Audio download completed: %s bytes", Path(data["file_path"]).stat().st_size)
     return Track(
         title=data["title"],
         duration=format_duration(data["duration"]),
@@ -211,10 +214,12 @@ async def get_track(query: str, requested_by: str = None) -> Track:
 
 async def join_and_play(chat_id, track):
     try:
+        logger.info("VC play requested for chat %s", chat_id)
         await call_py.play(chat_id, MediaStream(track.file_path,
             audio_parameters=AudioQuality.HIGH))
     except NoActiveGroupCall as exc:
         raise RuntimeError("Start a voice chat in the group first") from exc
+    logger.info("VC play accepted for chat %s", chat_id)
     cleanup(current.get(chat_id))
     current[chat_id] = track
     active[chat_id] = True
@@ -239,6 +244,7 @@ async def enqueue(chat_id, track, generation):
             await join_and_play(chat_id, track)
             return 0
         q.append(track)
+        await discard_prefetch(chat_id)
         return len(q)
 
 def schedule_prefetch(chat_id):
@@ -305,7 +311,7 @@ async def _next(chat_id):
                 if not track:
                     return
                 async with locks[chat_id]:
-                    if generation != generations[chat_id] or not autoplay[chat_id] or active.get(chat_id):
+                    if generation != generations[chat_id] or not autoplay[chat_id] or active.get(chat_id) or get_queue(chat_id):
                         cleanup(track)
                         return
                     try:
@@ -585,7 +591,9 @@ async def search_tracks(query):
     if hit and time.monotonic() - hit[0] < 300:
         return hit[1]
     async with search_slots:
+        logger.info("Music search started")
         results = await asyncio.to_thread(_search, query)
+        logger.info("Music search completed: %s results", len(results))
     search_cache[key] = (time.monotonic(), results)
     while len(search_cache) > 200:
         search_cache.popitem(last=False)
@@ -671,7 +679,7 @@ async def prepare_selection(status, url, name, generation):
     except Exception:
         cleanup(track)
         logger.exception("Playback preparation failed")
-        await status.edit_text("Unable to prepare playback. Check console and active voice chat.")
+        await status.edit_text("Unable to prepare playback. Check Render logs for the exact error (download or VC).")
         return
     if position:
         await status.edit_text(now_playing_text(track, True, position), reply_markup=player_keyboard(status.chat.id in paused_at))
@@ -926,7 +934,7 @@ async def main():
         await bot.start()
         WEB_READY = True
         logger.info("Bot and assistant started. Listening...")
-        monitor = spawn(watchdog()) if os.getenv("MELUNE_WATCHDOG", "0") == "1" else None
+        monitor = spawn(watchdog()) if os.getenv("MELUNE_WATCHDOG", "1") == "1" else None
         await shutdown.wait()
     finally:
         WEB_READY = False
