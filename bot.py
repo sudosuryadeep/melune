@@ -5,7 +5,7 @@ Requires (requirements.txt):
     kurigram>=2.1.38      # pyrogram-compatible fork, imports as `pyrogram`
     tgcrypto
     py-tgcalls>=2.1.0
-    yt-dlp>=2024.10.0
+    Elite Music API (HTTP)
     python-dotenv>=1.0.1
     Pillow
     aiohttp
@@ -55,7 +55,10 @@ from pytgcalls import PyTgCalls, filters as call_filters
 from pytgcalls.types import MediaStream, AudioQuality
 from pytgcalls.exceptions import NoActiveGroupCall
 
-import yt_dlp
+import json
+from urllib.parse import urlencode, urlparse, parse_qs
+from urllib.error import HTTPError
+import subprocess
 
 # =====================================================================
 # CONFIG
@@ -162,68 +165,110 @@ def format_duration(seconds) -> str:
 # YOUTUBE SEARCH / DOWNLOAD
 # =====================================================================
 
+ELITE_API = "https://elite-music-api.vercel.app/api"
+
+
+def elite_json(route, params=None):
+    url = ELITE_API + route + ("?" + urlencode(params) if params else "")
+    with urllib.request.urlopen(url, timeout=20) as response:
+        payload = json.load(response)
+    if not payload.get("success"):
+        raise RuntimeError(str(payload.get("message", "Elite API error"))[:200])
+    return payload.get("data")
+
+
+def video_id(query):
+    u = urlparse(query)
+    if u.hostname in ("www.youtube.com", "youtube.com", "music.youtube.com"):
+        value = parse_qs(u.query).get("v", [""])[0]
+    elif u.hostname == "youtu.be":
+        value = u.path.strip("/")
+    else:
+        value = query
+    return value if re.fullmatch(r"[A-Za-z0-9_-]{11}", value) else None
+
+
+def elite_rows(data):
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if isinstance(data, dict):
+        if data.get("videoId") or data.get("id"):
+            return [data]
+        for key in ("songs", "results", "items", "tracks", "data", "song"):
+            if key in data:
+                rows = elite_rows(data[key])
+                if rows:
+                    return rows
+    return []
+
+
+def elite_track(row):
+    ident = video_id(str(row.get("videoId") or row.get("id") or ""))
+    duration = row.get("durationSeconds") or row.get("duration_seconds") or row.get("duration") or 0
+    if isinstance(duration, dict):
+        duration = duration.get("seconds") or duration.get("text") or 0
+    try:
+        seconds = 0
+        for part in str(duration).split(":"):
+            seconds = seconds * 60 + int(float(part))
+    except (ValueError, TypeError):
+        seconds = 0
+    artists = row.get("artists") or row.get("artist") or row.get("author")
+    if isinstance(artists, list):
+        artists = ", ".join(str(x.get("name", "")) if isinstance(x, dict) else str(x) for x in artists)
+    if isinstance(artists, dict):
+        artists = artists.get("name")
+    thumb = row.get("thumbnails") or row.get("thumbnail")
+    if isinstance(thumb, list):
+        thumb = thumb[-1] if thumb else None
+    if isinstance(thumb, dict):
+        thumb = thumb.get("url")
+    if not ident:
+        return None
+    return dict(title=row.get("title") or row.get("name") or "Unknown", duration=seconds,
+                url="https://www.youtube.com/watch?v=" + ident, artist=artists,
+                thumbnail=thumb if isinstance(thumb, str) else None)
+
+
 def _search_and_download(query: str) -> dict:
     folder = Path(tempfile.mkdtemp(dir=CACHE))
-
-    opts = {
-        "format": "bestaudio/best",
-        "outtmpl": str(folder / "audio.%(ext)s"),
-        "noplaylist": True,
-        "quiet": True,
-        "default_search": "ytsearch1",
-        "socket_timeout": 20,
-        "retries": 3,
-        "fragment_retries": 3,
-        "concurrent_fragment_downloads": 1,
-        "max_filesize": 100 * 1024 * 1024,
-        "match_filter": yt_dlp.utils.match_filter_func(
-            "duration <= 1800 & !is_live"
-        ),
-
-        # JavaScript runtime support
-        "js_runtimes": {
-            "node": {
-                "path": "/usr/local/bin/node"
-            }
-        },
-    }
-
     try:
-        if DOWNLOAD_RATE > 0 and any(active.values()):
-            opts["ratelimit"] = DOWNLOAD_RATE
-
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(query, download=True)
-
-            if info and "entries" in info:
-                info = next(
-                    (x for x in info["entries"] if x), None
-                )
-
-            if not info:
-                raise ValueError(
-                    "No playable track found (maximum 30 minutes)"
-                )
-
-            path = Path(ydl.prepare_filename(info))
-
-            if not path.is_file():
-                raise ValueError("Audio download did not complete")
-
-            return dict(
-                title=info.get("title", "Unknown"),
-                duration=info.get("duration", 0),
-                url=info.get("webpage_url", query),
-                thumbnail=info.get("thumbnail"),
-                artist=info.get("artist")
-                or info.get("uploader")
-                or info.get("channel"),
-                file_path=str(path),
-            )
-
+        ident = video_id(query)
+        if not ident:
+            results = _search(query)
+            if not results:
+                raise ValueError("No matching tracks")
+            ident = video_id(results[0]["url"])
+        rows = elite_rows(elite_json(f"/songs/{ident}"))
+        track = elite_track(rows[0]) if rows else None
+        if not track or not 0 < track["duration"] <= 1800:
+            raise ValueError("Missing song metadata or duration exceeds 30 minutes")
+        path = folder / "audio.mp3"
+        logger.info("Elite audio request started")
+        with urllib.request.urlopen(ELITE_API + f"/songs/{ident}/stream", timeout=30) as response:
+            content_type = response.headers.get_content_type()
+            if not content_type.startswith("audio/") and content_type != "application/octet-stream":
+                raise ValueError("Elite returned non-audio response: " + content_type)
+            total = 0
+            deadline = time.monotonic() + 180
+            with path.open("wb") as output:
+                while True:
+                    chunk = response.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > 100 * 1024 * 1024 or time.monotonic() > deadline:
+                        raise ValueError("Audio size or download time limit exceeded")
+                    output.write(chunk)
+        probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=15)
+        if probe.returncode or "audio" not in probe.stdout:
+            raise ValueError("Elite response is not playable audio")
+        return dict(track, file_path=str(path))
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)
         raise
+
+
 async def get_track(query: str, requested_by: str = None) -> Track:
     logger.info("Audio download queued")
     async with download_slots:
@@ -613,9 +658,10 @@ search_cache = OrderedDict()
 search_slots = asyncio.Semaphore(1)
 
 def _search(query):
-    with yt_dlp.YoutubeDL({"quiet": True, "extract_flat": True, "skip_download": True, "socket_timeout": 10, "retries": 1}) as ydl:
-        data = ydl.extract_info(("ytsearch15:" if query == TREND_QUERY else "ytsearch5:") + query, download=False)
-    return [dict(title=x.get("title") or "Unknown", duration=x.get("duration"), url="https://www.youtube.com/watch?v="+x["id"]) for x in data.get("entries", []) if x and x.get("id") and x.get("duration") and x["duration"] <= 1800]
+    limit = 15 if query == TREND_QUERY else 5
+    rows = elite_rows(elite_json("/search/songs", {"query": query, "limit": limit, "page": 0}))
+    tracks = [elite_track(row) for row in rows]
+    return [t for t in tracks if t and 0 < t["duration"] <= 1800][:limit]
 
 async def search_tracks(query):
     key = query.casefold()
